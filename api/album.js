@@ -11,18 +11,63 @@ module.exports = async function handler(req, res) {
   let body = req.body || {};
   if (typeof body === 'string') { try { body = JSON.parse(body); } catch(e) {} }
   const query = body.query;
-  if (!query) { res.status(400).json({ error: 'query 없음' }); return; }
 
   try {
-    // ── 1. iTunes Search API ──
+    // ── 모드 A: 후보 목록 { mode: 'search', query } ──
+    if (body.mode === 'search') {
+      if (!query) { res.status(400).json({ error: 'query 없음' }); return; }
+      const seen = new Set();
+      const candidates = [];
+      const add = (results, country, bonus = 0) => {
+        for (const r of results) {
+          if (!r.artworkUrl100 || seen.has(r.collectionId)) continue;
+          seen.add(r.collectionId);
+          candidates.push({
+            collectionId: r.collectionId,
+            country,
+            albumName: r.collectionName,
+            artistName: r.artistName,
+            year: (r.releaseDate || '').slice(0, 4),
+            trackCount: r.trackCount || 0,
+            thumb: r.artworkUrl100.replace('100x100bb', '200x200bb'),
+            _score: matchScore(query, r) + bonus
+          });
+        }
+      };
+      for (const country of COUNTRIES) {
+        add(await itunesSearch(query, country, 10), country);
+        if (candidates.some(c => c._score >= 2)) break; // 아티스트가 맞는 결과가 있으면 충분
+      }
+      // "IVE I AM"처럼 전체 검색어가 엉뚱한 앨범만 내면 첫 단어(아티스트 추정)로 재검색.
+      // 재검색 결과에 +1 가산 → 한글 아티스트명("아이브 ...")이라 이름 매칭이 안 돼도 엉뚱한 결과보다 위로
+      const first = query.trim().split(/\s+/)[0];
+      if (!candidates.some(c => c._score >= 2) && first && first !== query.trim()) {
+        add(await itunesSearch(first, COUNTRIES[0], 25), COUNTRIES[0], 1);
+      }
+      candidates.sort((a, b) => b._score - a._score); // 안정 정렬: 같은 점수는 iTunes 순서 유지
+      res.status(200).json({
+        ok: true, query,
+        candidates: candidates.slice(0, 6).map(({ _score, ...c }) => c)
+      });
+      return;
+    }
+
+    // ── 모드 B: 선택한 앨범 { collectionId, country } / 모드 C(기존): { query } → 1번 결과 ──
     let result = null;
-    for (const country of ['kr', 'us', 'jp']) {
-      const r = await fetch(
-        `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=music&entity=album&limit=3&country=${country}`,
-        { headers: { 'User-Agent': 'Mozilla/5.0' } }
-      );
+    if (body.collectionId) {
+      const id = String(body.collectionId);
+      const country = COUNTRIES.includes(body.country) ? body.country : COUNTRIES[0];
+      if (!/^\d+$/.test(id)) { res.status(400).json({ error: 'collectionId 형식 오류' }); return; }
+      const r = await fetch(`https://itunes.apple.com/lookup?id=${id}&entity=album&country=${country}`,
+        { headers: { 'User-Agent': 'Mozilla/5.0' } });
       const data = await r.json();
-      if (data.results && data.results[0]) { result = data.results[0]; break; }
+      result = (data.results || []).find(x => x.wrapperType === 'collection') || null;
+    } else {
+      if (!query) { res.status(400).json({ error: 'query 없음' }); return; }
+      for (const country of COUNTRIES) {
+        const results = await itunesSearch(query, country, 3);
+        if (results[0]) { result = results[0]; break; }
+      }
     }
     if (!result || !result.artworkUrl100) {
       res.status(404).json({ error: '앨범을 찾을 수 없습니다', query });
@@ -57,8 +102,10 @@ module.exports = async function handler(req, res) {
       ok: true,
       coverUrl,
       source: 'Apple Music',
+      collectionId: result.collectionId,
       albumName: result.collectionName,
       artistName: result.artistName,
+      year: (result.releaseDate || '').slice(0, 4),
       palette,
       imageData: `data:${contentType};base64,${base64}`
     });
@@ -67,6 +114,31 @@ module.exports = async function handler(req, res) {
     res.status(500).json({ error: e.message });
   }
 };
+
+// 한국에는 iTunes Store가 없어 country=kr 검색은 항상 0건 → us, jp 순으로 검색
+const COUNTRIES = ['us', 'jp'];
+
+// 검색어와 결과의 일치도: 아티스트 일치 2점 + 앨범명 단어 일치 1점씩
+function matchScore(query, r) {
+  const q = query.toLowerCase();
+  const artist = (r.artistName || '').toLowerCase();
+  const artistWords = artist.split(/[\s,&]+/).filter(Boolean);
+  const toks = q.split(/\s+/).filter(t => t.length >= 2);
+  let score = 0;
+  if ((artist && q.includes(artist)) || toks.some(t => artistWords.includes(t))) score += 2;
+  const album = (r.collectionName || '').toLowerCase();
+  toks.forEach(t => { if (!artistWords.includes(t) && album.includes(t)) score += 1; });
+  return score;
+}
+
+async function itunesSearch(term, country, limit) {
+  const r = await fetch(
+    `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&media=music&entity=album&limit=${limit}&country=${country}`,
+    { headers: { 'User-Agent': 'Mozilla/5.0' } }
+  );
+  const data = await r.json();
+  return data.results || [];
+}
 
 // ── k-means 색상 추출 (실제 RGB 픽셀) ──
 function kmeans(rawPixels, width, height, k = 6) {
